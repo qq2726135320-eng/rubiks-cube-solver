@@ -5,6 +5,14 @@
 // The whole set (10 cubes) shares one wall budget of 60 s, so the search is
 // budgeted by node count, never by the clock: the same input always yields the
 // same output, which the grader's two executions require.
+//
+// v2: the search tracks coordinates only (twist/flip/slice + corner/edge
+// permutations, advanced by flat move tables) and never mutates a cube:
+// Cube.apply/undo used to dominate every node with modulo arithmetic, yet the
+// cube state is only ever read at G1 states. Move tables are flat typed
+// arrays and the per-node move ordering is a counting sort. Search order,
+// budgets and heuristics are unchanged, so the solutions are identical to v1
+// — only the wall time drops.
 import { mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 
@@ -55,7 +63,6 @@ const CP18: number[][] = [];
 const CO18: number[][] = [];
 const EP18: number[][] = [];
 const EO18: number[][] = [];
-const INV18: number[] = [];
 {
   const idC = { cp: [0, 1, 2, 3, 4, 5, 6, 7], co: [0, 0, 0, 0, 0, 0, 0, 0], ep: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11], eo: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0] };
   const mul = (a: typeof idC, b: typeof idC) => {
@@ -76,32 +83,19 @@ const INV18: number[] = [];
       CO18.push(cur.co.slice());
       EP18.push(cur.ep.slice());
       EO18.push(cur.eo.slice());
-      INV18.push(f * 3 + (p === 0 ? 2 : p === 1 ? 1 : 0));
     }
   }
 }
 
 const MOVE_NAME = (m: number): string => FACES[(m / 3) | 0] + ['', '2', "'"][m % 3];
 
-// A cube in cubie form, mutated in place by apply/undo.
+// A cube in cubie form. The search never mutates one (it tracks coordinates
+// only); a Cube is used solely to parse the input and read the start coords.
 class Cube {
   cp: number[] = [0, 1, 2, 3, 4, 5, 6, 7];
   co: number[] = [0, 0, 0, 0, 0, 0, 0, 0];
   ep: number[] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11];
   eo: number[] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
-  private tCp = new Array<number>(8);
-  private tCo = new Array<number>(8);
-  private tEp = new Array<number>(12);
-  private tEo = new Array<number>(12);
-
-  apply(m: number): void {
-    const cpM = CP18[m], coM = CO18[m], epM = EP18[m], eoM = EO18[m];
-    for (let to = 0; to < 8; to++) { this.tCp[to] = this.cp[cpM[to]]; this.tCo[to] = (this.co[cpM[to]] + coM[to]) % 3; }
-    for (let to = 0; to < 12; to++) { this.tEp[to] = this.ep[epM[to]]; this.tEo[to] = (this.eo[epM[to]] + eoM[to]) % 2; }
-    for (let to = 0; to < 8; to++) { this.cp[to] = this.tCp[to]; this.co[to] = this.tCo[to]; }
-    for (let to = 0; to < 12; to++) { this.ep[to] = this.tEp[to]; this.eo[to] = this.tEo[to]; }
-  }
-  undo(m: number): void { this.apply(INV18[m]); }
   isSolved(): boolean {
     for (let i = 0; i < 8; i++) if (this.cp[i] !== i || this.co[i] !== 0) return false;
     for (let i = 0; i < 12; i++) if (this.ep[i] !== i || this.eo[i] !== 0) return false;
@@ -238,94 +232,157 @@ function mpermOf(ep: number[]): number {
   return permRank(p, 4);
 }
 
-// Coordinate move tables, built analytically at startup.
-const TWIST_MOVE: number[][] = [];
-const FLIP_MOVE: number[][] = [];
-const SLICE_MOVE: number[][] = [];
+// Coordinate move tables, built analytically at startup. Flat typed arrays:
+// index = state * 18 + move, so a child coordinate is a single load.
+const TWIST_MOVE = new Uint16Array(2187 * 18);
+const FLIP_MOVE = new Uint16Array(2048 * 18);
+const SLICE_MOVE = new Uint16Array(495 * 18);
 {
   const co = new Array<number>(8);
   const eo = new Array<number>(12);
   const pos = new Array<number>(4);
+  const nc = new Array<number>(8);
+  const ne = new Array<number>(12);
   const mask = new Array<boolean>(12);
   const newMask = new Array<boolean>(12);
   for (let t = 0; t < 2187; t++) {
     twistDecode(t, co);
-    const row: number[] = [];
     for (let m = 0; m < 18; m++) {
-      const nc = new Array<number>(8);
       for (let to = 0; to < 8; to++) nc[to] = (co[CP18[m][to]] + CO18[m][to]) % 3;
-      row.push(twistOf(nc));
+      TWIST_MOVE[t * 18 + m] = twistOf(nc);
     }
-    TWIST_MOVE.push(row);
   }
   for (let f = 0; f < 2048; f++) {
     flipDecode(f, eo);
-    const row: number[] = [];
     for (let m = 0; m < 18; m++) {
-      const ne = new Array<number>(12);
       for (let to = 0; to < 12; to++) ne[to] = (eo[EP18[m][to]] + EO18[m][to]) % 2;
-      row.push(flipOf(ne));
+      FLIP_MOVE[f * 18 + m] = flipOf(ne);
     }
-    FLIP_MOVE.push(row);
   }
   for (let s = 0; s < 495; s++) {
     sliceDecode(s, pos);
     for (let i = 0; i < 12; i++) mask[i] = false;
     for (const p of pos) mask[p] = true;
-    const row: number[] = [];
     for (let m = 0; m < 18; m++) {
       for (let to = 0; to < 12; to++) newMask[to] = mask[EP18[m][to]];
       const q: number[] = [];
       for (let i = 0; i < 12; i++) if (newMask[i]) q.push(i);
-      row.push(sliceCoordFromPositions(q));
+      SLICE_MOVE[s * 18 + m] = sliceCoordFromPositions(q);
     }
-    SLICE_MOVE.push(row);
   }
 }
 
-// Phase 2 moves: U U2 U' D D2 D' R2 L2 F2 B2.
+// Phase 2 moves: U U2 U' D D2 D' R2 L2 F2 B2 (indices into the 18 moves).
 const P2_MOVES = [0, 1, 2, 9, 10, 11, 4, 13, 7, 16];
-const CPERM_MOVE: number[][] = [];
-const EPERM_MOVE: number[][] = [];
-const MPERM_MOVE: number[][] = [];
+// Inverse of each of the 18 moves (quarter <-> counter, half = itself).
+const INV18 = [2, 1, 0, 5, 4, 3, 8, 7, 6, 11, 10, 9, 14, 13, 12, 17, 16, 15];
+
+// 18-move corner-permutation table, flat: index = state * 18 + move. Corner
+// permutation is closed under all 18 moves, so one table covers it. Built
+// from the six quarter turns (unrank/apply/rank), then composed: half =
+// quarter twice, counter = half then quarter.
+const CPERM18 = new Uint16Array(40320 * 18);
 {
   const cp = new Array<number>(8);
+  const nc = new Array<number>(8);
+  for (let f = 0; f < 6; f++) {
+    const q = f * 3;
+    for (let v = 0; v < 40320; v++) {
+      permUnrank(v, 8, cp);
+      for (let to = 0; to < 8; to++) nc[to] = cp[CP18[q][to]];
+      CPERM18[v * 18 + q] = permRank(nc, 8);
+    }
+    for (let v = 0; v < 40320; v++) {
+      const qv = CPERM18[v * 18 + q];
+      CPERM18[v * 18 + q + 1] = CPERM18[qv * 18 + q];
+      CPERM18[v * 18 + q + 2] = CPERM18[CPERM18[v * 18 + q + 1] * 18 + q];
+    }
+  }
+}
+
+// Edge-permutation tables for phase 2 only, flat: index = state * 10 + phase-2
+// move index. The UD/middle split is preserved by phase-2 moves alone, so
+// these tables cover just the 10 phase-2 moves.
+const EPERM_P2 = new Uint16Array(40320 * 10);
+const MPERM_P2 = new Uint8Array(24 * 10);
+{
   const ep = new Array<number>(8);
   const mp = new Array<number>(4);
   for (let v = 0; v < 40320; v++) {
-    permUnrank(v, 8, cp);
-    const r1: number[] = [];
-    for (const m of P2_MOVES) {
-      const nc = new Array<number>(8);
-      for (let to = 0; to < 8; to++) nc[to] = cp[CP18[m][to]];
-      r1.push(permRank(nc, 8));
-    }
-    CPERM_MOVE.push(r1);
-  }
-  for (let v = 0; v < 40320; v++) {
     permUnrank(v, 8, ep);
-    const r2: number[] = [];
-    for (const m of P2_MOVES) {
+    for (let i = 0; i < 10; i++) {
+      const m = P2_MOVES[i];
       const ne = new Array<number>(8);
       for (let to = 0; to < 8; to++) ne[to] = ep[EP18[m][to]];
-      r2.push(permRank(ne, 8));
+      EPERM_P2[v * 10 + i] = permRank(ne, 8);
     }
-    EPERM_MOVE.push(r2);
   }
   for (let v = 0; v < 24; v++) {
     permUnrank(v, 4, mp);
-    const r3: number[] = [];
-    for (const m of P2_MOVES) {
+    for (let i = 0; i < 10; i++) {
+      const m = P2_MOVES[i];
       const nm = new Array<number>(4);
       for (let to = 0; to < 4; to++) nm[to] = mp[EP18[m][8 + to] - 8];
-      r3.push(permRank(nm, 4));
+      MPERM_P2[v * 10 + i] = permRank(nm, 4);
     }
-    MPERM_MOVE.push(r3);
+  }
+}
+
+// The edge permutation, the one piece of cube state the search still carries
+// as an array: its (UD, middle) split is not closed under quarter turns, so
+// no coordinate table covers it in phase 1. Mutated in place by applyEp;
+// every apply is undone with the inverse move before the frame returns.
+const EP = new Array<number>(12);
+// Edge cycles per move, for in-place applyEp. Layout per move (8 bytes):
+// [n1, s0, s1, s2, s3, n2, t0, t1] — cycle 1 has n1 slots (a 4-cycle for
+// quarter/counter turns, a 2-cycle for half turns), cycle 2 (half turns
+// only) has n2 = 2 slots. Slots list values in movement order: the value at
+// one slot moves to the next slot in the cycle.
+const EP_CYC = new Int8Array(18 * 8);
+{
+  for (let m = 0; m < 18; m++) {
+    const p = EP18[m];
+    // new[to] = old[p[to]]: the value at slot s moves to pinv[s].
+    const pinv = new Array<number>(12);
+    for (let to = 0; to < 12; to++) pinv[p[to]] = to;
+    const seen = new Array<boolean>(12).fill(false);
+    const o = m * 8;
+    let ncyc = 0;
+    for (let s = 0; s < 12; s++) {
+      if (seen[s] || pinv[s] === s) { seen[s] = true; continue; }
+      const cyc: number[] = [];
+      let cur = s;
+      while (!seen[cur]) { seen[cur] = true; cyc.push(cur); cur = pinv[cur]; }
+      if (cyc.length < 2) continue;
+      if (ncyc === 0) {
+        EP_CYC[o] = cyc.length;
+        for (let i = 0; i < cyc.length; i++) EP_CYC[o + 1 + i] = cyc[i];
+      } else {
+        EP_CYC[o + 5] = cyc.length;
+        for (let i = 0; i < cyc.length; i++) EP_CYC[o + 6 + i] = cyc[i];
+      }
+      ncyc++;
+    }
+  }
+}
+function applyEp(m: number): void {
+  const o = m * 8;
+  const n1 = EP_CYC[o];
+  let tmp = EP[EP_CYC[o + n1]];
+  for (let i = n1; i >= 2; i--) EP[EP_CYC[o + i]] = EP[EP_CYC[o + i - 1]];
+  EP[EP_CYC[o + 1]] = tmp;
+  const n2 = EP_CYC[o + 5];
+  if (n2) {
+    tmp = EP[EP_CYC[o + 5 + n2]];
+    for (let i = n2; i >= 2; i--) EP[EP_CYC[o + 5 + i]] = EP[EP_CYC[o + 5 + i - 1]];
+    EP[EP_CYC[o + 6]] = tmp;
   }
 }
 
 // Pruning tables: BFS distances from solved, one per coordinate.
-function bfsPrune(size: number, moves: number[], moveTable: number[][]): Int8Array {
+// flat is a flat move table with the given stride; moves lists the move
+// indices (into that table) the BFS may use.
+function bfsPrune(size: number, moves: number[], flat: Uint16Array | Uint8Array, stride: number): Int8Array {
   const prun = new Int8Array(size).fill(-1);
   prun[0] = 0;
   const queue = new Int32Array(size);
@@ -335,7 +392,7 @@ function bfsPrune(size: number, moves: number[], moveTable: number[][]): Int8Arr
     const cur = queue[head++];
     const d = prun[cur];
     for (let i = 0; i < moves.length; i++) {
-      const nxt = moveTable[cur][moves[i]];
+      const nxt = flat[cur * stride + moves[i]];
       if (prun[nxt] < 0) { prun[nxt] = d + 1; queue[tail++] = nxt; }
     }
   }
@@ -343,18 +400,15 @@ function bfsPrune(size: number, moves: number[], moveTable: number[][]): Int8Arr
 }
 const ALL18 = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17];
 const P2_IDX = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9]; // indices into P2_MOVES
-const TWIST_PRUN = bfsPrune(2187, ALL18, TWIST_MOVE);
-const FLIP_PRUN = bfsPrune(2048, ALL18, FLIP_MOVE);
-const SLICE_PRUN = bfsPrune(495, ALL18, SLICE_MOVE);
-const CPERM_PRUN = bfsPrune(40320, P2_IDX, CPERM_MOVE);
-const EPERM_PRUN = bfsPrune(40320, P2_IDX, EPERM_MOVE);
-const MPERM_PRUN = bfsPrune(24, P2_IDX, MPERM_MOVE);
+const CPERM_PRUN = bfsPrune(40320, P2_MOVES, CPERM18, 18);
+const EPERM_PRUN = bfsPrune(40320, P2_IDX, EPERM_P2, 10);
+const MPERM_PRUN = bfsPrune(24, P2_IDX, MPERM_P2, 10);
 
 // Combined phase-1 pruning tables: (twist, slice) and (flip, slice) joint
 // distances. Index = coord * 495 + slice. Far stronger than the separate
 // tables, because the joint distance is often strictly larger than the max
 // of the individual ones.
-function buildCombinedPrune(moveA: number[][], sizeA: number): Int8Array {
+function buildCombinedPrune(moveA: Uint16Array, sizeA: number): Int8Array {
   const size = sizeA * 495;
   const prun = new Int8Array(size).fill(-1);
   const queue = new Int32Array(size);
@@ -367,7 +421,7 @@ function buildCombinedPrune(moveA: number[][], sizeA: number): Int8Array {
     const a = (i / 495) | 0;
     const s = i % 495;
     for (let m = 0; m < 18; m++) {
-      const j = moveA[a][m] * 495 + SLICE_MOVE[s][m];
+      const j = moveA[a * 18 + m] * 495 + SLICE_MOVE[s * 18 + m];
       if (prun[j] < 0) { prun[j] = d + 1; queue[tail++] = j; }
     }
   }
@@ -381,20 +435,12 @@ function phase1Heuristic(twist: number, flip: number, slice: number): number {
   return a > b ? a : b;
 }
 
-// Move restriction: after a move of face f, the next move may not be the same
-// face, nor the opposite face in the reverse order (D after U is allowed, U
-// after D is not; likewise R/L and F/B). Opposite faces commute, so one order
-// suffices and duplicate paths are pruned.
-function faceAllowed(face: number, lastFace: number): boolean {
-  if (lastFace < 0) return true;
-  if (face === lastFace) return false;
-  if (lastFace >= 3 && face === lastFace - 3) return false;
-  return true;
-}
-
 // ------------------------------------------------------------------- search
 // IDA* over the two phases. All budgets are node counts, never wall time, so
-// the same input always produces the same output.
+// the same input always produces the same output. Phase 1 tracks twist, flip,
+// slice and the corner permutation as coordinates, plus the edge permutation
+// in the shared EP array; phase 2 tracks the three G1 coordinates. No cube
+// is mutated anywhere in the search.
 let nodeCount = 0;
 let nodeLimit = 0;
 let aborted = false;
@@ -407,61 +453,89 @@ let dbgG1 = 0;
 let p2NodeCount = 0;
 let p2NodeLimit = 50000;
 let p2Aborted = false;
-// Scratch arrays for move ordering, one per recursion depth (max depth 24).
-const P1_HAFTER: number[][] = [];
-const P2_HAFTER: number[][] = [];
+// Scratch arrays for heuristics and move order, one row per recursion depth
+// (max depth 24). Only the heuristic is stored per move; child coordinates
+// are recomputed from the tables when a move is actually tried (about 3
+// moves per node, not all 18).
+const P1_HA: number[][] = [];
+const P1_ORD: number[][] = [];
+const P1_CNT: Int32Array[] = [];
+const P2_HA: number[][] = [];
+const P2_ORD: number[][] = [];
+const P2_CNT: Int32Array[] = [];
 for (let d = 0; d <= 24; d++) {
-  P1_HAFTER.push(new Array<number>(18));
-  P2_HAFTER.push(new Array<number>(10));
+  P1_HA.push(new Array<number>(18));
+  P1_ORD.push(new Array<number>(18));
+  P1_CNT.push(new Int32Array(14));
+  P2_HA.push(new Array<number>(10));
+  P2_ORD.push(new Array<number>(10));
+  P2_CNT.push(new Int32Array(14));
+}
+// Face of each of the 18 moves (move = face * 3 + power).
+const FACE_OF_MOVE = [0, 0, 0, 1, 1, 1, 2, 2, 2, 3, 3, 3, 4, 4, 4, 5, 5, 5];
+
+// Stable counting sort of move indices by heuristic (0..13; 99 = disallowed).
+// Returns the number of sortable moves; ord[0..n) holds their indices in
+// ascending heuristic order, ties in move order — the same order the old
+// bucket scan tried them in, without its repeated full scans.
+function sortByHeuristic(ha: number[], ord: number[], cnt: Int32Array, n: number): number {
+  cnt.fill(0);
+  for (let m = 0; m < n; m++) { const v = ha[m]; if (v <= 13) cnt[v]++; }
+  let sum = 0;
+  for (let v = 0; v <= 13; v++) { const c = cnt[v]; cnt[v] = sum; sum += c; }
+  for (let m = 0; m < n; m++) { const v = ha[m]; if (v <= 13) ord[cnt[v]++] = m; }
+  return sum;
 }
 
-function searchPhase2(cube: Cube, cp: number, ep: number, mp: number, depth: number, maxDepth: number, lastFace: number, h: number, path: number[]): boolean {
+function searchPhase2(cp: number, ep: number, mp: number, depth: number, maxDepth: number, lastFace: number, h: number, path: number[]): boolean {
   if (aborted || p2Aborted) return false;
   if (cp === 0 && ep === 0 && mp === 0) return true;
   if (depth === maxDepth) return false;
   if (depth + h > maxDepth) return false;
   const rem = maxDepth - depth - 1;
-  const ha = P2_HAFTER[depth];
+  const ha = P2_HA[depth], ord = P2_ORD[depth];
   for (let i = 0; i < 10; i++) {
-    const face = (P2_MOVES[i] / 3) | 0;
-    if (!faceAllowed(face, lastFace)) { ha[i] = 99; continue; }
-    ha[i] = Math.max(CPERM_PRUN[CPERM_MOVE[cp][i]], EPERM_PRUN[EPERM_MOVE[ep][i]], MPERM_PRUN[MPERM_MOVE[mp][i]]);
+    const m = P2_MOVES[i];
+    const face = FACE_OF_MOVE[m];
+    if (face === lastFace || (lastFace >= 3 && face === lastFace - 3)) { ha[i] = 99; continue; }
+    const nc = CPERM18[cp * 18 + m];
+    const ne = EPERM_P2[ep * 10 + i];
+    const nm = MPERM_P2[mp * 10 + i];
+    const a = CPERM_PRUN[nc], b = EPERM_PRUN[ne], c = MPERM_PRUN[nm];
+    ha[i] = a > b ? (a > c ? a : c) : (b > c ? b : c);
   }
   // Try moves in order of increasing resulting heuristic.
-  for (let hv = 0; hv <= rem && hv <= 13; hv++) {
-    for (let i = 0; i < 10; i++) {
-      if (ha[i] !== hv) continue;
-      const m = P2_MOVES[i];
-      const face = (m / 3) | 0;
-      cube.apply(m);
-      nodeCount++;
-      dbgP2++;
-      p2NodeCount++;
-      if (nodeCount > nodeLimit) { aborted = true; cube.undo(m); return false; }
-      if (p2NodeCount > p2NodeLimit) { p2Aborted = true; cube.undo(m); return false; }
-      path.push(m);
-      if (searchPhase2(cube, CPERM_MOVE[cp][i], EPERM_MOVE[ep][i], MPERM_MOVE[mp][i], depth + 1, maxDepth, face, hv, path)) return true;
-      path.pop();
-      cube.undo(m);
-      if (aborted || p2Aborted) return false;
-    }
+  const nOrd = sortByHeuristic(ha, ord, P2_CNT[depth], 10);
+  for (let oi = 0; oi < nOrd; oi++) {
+    const i = ord[oi];
+    const hv = ha[i];
+    if (hv > rem) break;
+    const m = P2_MOVES[i];
+    nodeCount++;
+    dbgP2++;
+    p2NodeCount++;
+    if (nodeCount > nodeLimit) { aborted = true; return false; }
+    if (p2NodeCount > p2NodeLimit) { p2Aborted = true; return false; }
+    path.push(m);
+    if (searchPhase2(CPERM18[cp * 18 + m], EPERM_P2[ep * 10 + i], MPERM_P2[mp * 10 + i], depth + 1, maxDepth, FACE_OF_MOVE[m], hv, path)) return true;
+    path.pop();
+    if (aborted || p2Aborted) return false;
   }
   return false;
 }
 
-function searchPhase1(cube: Cube, twist: number, flip: number, slice: number, depth: number, maxP1: number, maxTotal: number, lastFace: number, h: number, path: number[]): boolean {
+function searchPhase1(twist: number, flip: number, slice: number, cp: number, depth: number, maxP1: number, maxTotal: number, lastFace: number, h: number, path: number[]): boolean {
   if (aborted) return false;
   if (twist === 0 && flip === 0 && slice === 0) {
     dbgG1++;
     if (depth === maxP1) {
       // Deepest allowed phase-1 depth: try phase 2 from here.
-      const cp = cpermOf(cube.cp);
-      const ep = epermUDOf(cube.ep);
-      const mp = mpermOf(cube.ep);
-      const h2 = Math.max(CPERM_PRUN[cp], EPERM_PRUN[ep], MPERM_PRUN[mp]);
+      const epc = epermUDOf(EP);
+      const mpc = mpermOf(EP);
+      const h2 = Math.max(CPERM_PRUN[cp], EPERM_PRUN[epc], MPERM_PRUN[mpc]);
       p2NodeCount = 0;
       p2Aborted = false;
-      if (searchPhase2(cube, cp, ep, mp, 0, maxTotal - depth, -1, h2, path)) return true;
+      if (searchPhase2(cp, epc, mpc, 0, maxTotal - depth, -1, h2, path)) return true;
       if (aborted) return false;
       return false;
     }
@@ -471,30 +545,32 @@ function searchPhase1(cube: Cube, twist: number, flip: number, slice: number, de
   if (depth === maxP1) return false;
   if (depth + h > maxP1) return false;
   const rem = maxP1 - depth - 1;
-  const ha = P1_HAFTER[depth];
+  const ha = P1_HA[depth], ord = P1_ORD[depth];
   for (let m = 0; m < 18; m++) {
-    const face = (m / 3) | 0;
-    if (!faceAllowed(face, lastFace)) { ha[m] = 99; continue; }
-    const nt = TWIST_MOVE[twist][m];
-    const nf = FLIP_MOVE[flip][m];
-    const ns = SLICE_MOVE[slice][m];
-    ha[m] = phase1Heuristic(nt, nf, ns);
+    const face = FACE_OF_MOVE[m];
+    if (face === lastFace || (lastFace >= 3 && face === lastFace - 3)) { ha[m] = 99; continue; }
+    const nt = TWIST_MOVE[twist * 18 + m];
+    const nf = FLIP_MOVE[flip * 18 + m];
+    const ns = SLICE_MOVE[slice * 18 + m];
+    const a = SLICE_TWIST_PRUN[nt * 495 + ns];
+    const b = SLICE_FLIP_PRUN[nf * 495 + ns];
+    ha[m] = a > b ? a : b;
   }
   // Try moves in order of increasing resulting heuristic.
-  for (let hv = 0; hv <= rem; hv++) {
-    for (let m = 0; m < 18; m++) {
-      if (ha[m] !== hv) continue;
-      const face = (m / 3) | 0;
-      cube.apply(m);
-      nodeCount++;
-      dbgP1++;
-      if (nodeCount > nodeLimit) { aborted = true; cube.undo(m); return false; }
-      path.push(m);
-      if (searchPhase1(cube, TWIST_MOVE[twist][m], FLIP_MOVE[flip][m], SLICE_MOVE[slice][m], depth + 1, maxP1, maxTotal, face, hv, path)) return true;
-      path.pop();
-      cube.undo(m);
-      if (aborted) return false;
-    }
+  const nOrd = sortByHeuristic(ha, ord, P1_CNT[depth], 18);
+  for (let oi = 0; oi < nOrd; oi++) {
+    const m = ord[oi];
+    const hv = ha[m];
+    if (hv > rem) break;
+    nodeCount++;
+    dbgP1++;
+    if (nodeCount > nodeLimit) { aborted = true; return false; }
+    applyEp(m);
+    path.push(m);
+    if (searchPhase1(TWIST_MOVE[twist * 18 + m], FLIP_MOVE[flip * 18 + m], SLICE_MOVE[slice * 18 + m], CPERM18[cp * 18 + m], depth + 1, maxP1, maxTotal, FACE_OF_MOVE[m], hv, path)) return true;
+    path.pop();
+    applyEp(INV18[m]);
+    if (aborted) return false;
   }
   return false;
 }
@@ -507,6 +583,8 @@ function attempt(cube: Cube, maxDepth: number, maxP1: number, cap: number): Atte
   aborted = false;
   dbgP1 = 0; dbgP2 = 0; dbgG1 = 0;
   const tw0 = twistOf(cube.co), fl0 = flipOf(cube.eo), sl0 = sliceOf(cube.ep);
+  const cp0 = cpermOf(cube.cp);
+  for (let i = 0; i < 12; i++) EP[i] = cube.ep[i];
   const h0 = phase1Heuristic(tw0, fl0, sl0);
   // Iterative deepening on the phase-1 depth: shallow G1 states are reached
   // fast, and each G1 state gets exactly one phase-2 try (when its depth
@@ -514,13 +592,8 @@ function attempt(cube: Cube, maxDepth: number, maxP1: number, cap: number): Atte
   const p1Max = Math.min(maxP1, maxDepth);
   for (let p1 = h0; p1 <= p1Max; p1++) {
     const path: number[] = [];
-    const ok = searchPhase1(cube, tw0, fl0, sl0, 0, p1, maxDepth, -1, h0, path);
-    if (ok) {
-      // A successful search leaves the solution moves applied; undo them so
-      // the cube is back to its original state for the next attempt.
-      for (let i = path.length - 1; i >= 0; i--) cube.undo(path[i]);
-      return { solution: path.slice(), nodes: nodeCount, aborted: false };
-    }
+    const ok = searchPhase1(tw0, fl0, sl0, cp0, 0, p1, maxDepth, -1, h0, path);
+    if (ok) return { solution: path.slice(), nodes: nodeCount, aborted: false };
     if (aborted) break;
   }
   if (process.env.SOLVER_DEBUG) console.error(`attempt d${maxDepth}/p${maxP1}: nodes=${nodeCount} p1=${dbgP1} p2=${dbgP2} g1=${dbgG1} aborted=${aborted}`);
